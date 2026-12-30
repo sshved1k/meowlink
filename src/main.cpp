@@ -34,6 +34,9 @@ CEF_BOOTSTRAP_EXPORT int RunWinMain(HINSTANCE instance, LPTSTR, int,
   const std::wstring data_path = std::wstring(local_app_data) + L"\\Meowlink\\User Data";
   CoTaskMemFree(local_app_data);
   CefString(&settings.root_cache_path) = data_path;
+  // All tabs use the global request context and its persistent default profile.
+  CefString(&settings.cache_path) = data_path;
+  settings.persist_session_cookies = true;
   if (!CefInitialize(args, settings, new App, sandbox_info)) return CefGetExitCode();
   CefRunMessageLoop();
   CefShutdown();
