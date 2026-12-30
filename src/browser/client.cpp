@@ -1,51 +1,35 @@
 #include "browser/client.h"
 
-#include "include/cef_app.h"
-#include "include/views/cef_browser_view.h"
-#include "include/views/cef_textfield.h"
-#include "include/views/cef_window.h"
-#include "ui/browser_window.h"
+#include <utility>
 
 namespace meowlink {
 namespace {
-CefRefPtr<CefWindow> BrowserWindow(CefRefPtr<CefBrowser> browser) {
-  auto view = CefBrowserView::GetForBrowser(browser);
-  return view ? view->GetWindow() : nullptr;
-}
-
 class BrowserClient final : public CefClient,
                             public CefLifeSpanHandler,
                             public CefDisplayHandler,
                             public CefLoadHandler {
  public:
+  BrowserClient(std::weak_ptr<TabManager> tabs, TabId id)
+      : tabs_(std::move(tabs)), id_(id) {}
+
   CefRefPtr<CefLifeSpanHandler> GetLifeSpanHandler() override { return this; }
   CefRefPtr<CefDisplayHandler> GetDisplayHandler() override { return this; }
   CefRefPtr<CefLoadHandler> GetLoadHandler() override { return this; }
 
-  void OnAddressChange(CefRefPtr<CefBrowser> browser,
-                       CefRefPtr<CefFrame> frame,
+  void OnAddressChange(CefRefPtr<CefBrowser>, CefRefPtr<CefFrame> frame,
                        const CefString& url) override {
-    if (!frame->IsMain()) return;
-    auto window = BrowserWindow(browser);
-    if (!window) return;
-    auto field = window->GetViewForID(kAddress);
-    if (field) field->AsTextfield()->SetText(url);
+    if (frame->IsMain()) {
+      if (auto tabs = tabs_.lock()) tabs->OnAddressChange(id_, url);
+    }
   }
 
-  void OnTitleChange(CefRefPtr<CefBrowser> browser,
-                     const CefString& title) override {
-    auto window = BrowserWindow(browser);
-    if (window) window->SetTitle(title.ToString() + " - Meowlink");
+  void OnTitleChange(CefRefPtr<CefBrowser>, const CefString& title) override {
+    if (auto tabs = tabs_.lock()) tabs->OnTitleChange(id_, title);
   }
 
-  void OnLoadingStateChange(CefRefPtr<CefBrowser> browser, bool,
+  void OnLoadingStateChange(CefRefPtr<CefBrowser>, bool,
                             bool can_go_back, bool can_go_forward) override {
-    auto window = BrowserWindow(browser);
-    if (!window) return;
-    auto back = window->GetViewForID(kBack);
-    auto forward = window->GetViewForID(kForward);
-    if (back) back->SetEnabled(can_go_back);
-    if (forward) forward->SetEnabled(can_go_forward);
+    if (auto tabs = tabs_.lock()) tabs->OnNavigationChange(id_, can_go_back, can_go_forward);
   }
 
   bool OnBeforePopup(CefRefPtr<CefBrowser>, CefRefPtr<CefFrame>, int,
@@ -56,14 +40,26 @@ class BrowserClient final : public CefClient,
     return true;
   }
 
-  void OnBeforeClose(CefRefPtr<CefBrowser>) override { CefQuitMessageLoop(); }
+  bool DoClose(CefRefPtr<CefBrowser>) override {
+    if (auto tabs = tabs_.lock()) {
+      tabs->OnCloseReady(id_);
+      return true;
+    }
+    return false;
+  }
+
+  void OnBeforeClose(CefRefPtr<CefBrowser>) override {
+    if (auto tabs = tabs_.lock()) tabs->OnBrowserClosed(id_);
+  }
 
  private:
+  std::weak_ptr<TabManager> tabs_;
+  const TabId id_;
   IMPLEMENT_REFCOUNTING(BrowserClient);
 };
 }  // namespace
 
-CefRefPtr<CefClient> CreateBrowserClient() {
-  return new BrowserClient;
+CefRefPtr<CefClient> CreateBrowserClient(std::weak_ptr<TabManager> tabs, TabId id) {
+  return new BrowserClient(std::move(tabs), id);
 }
 }  // namespace meowlink

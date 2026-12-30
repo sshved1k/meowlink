@@ -24,6 +24,7 @@ SET_CEF_TARGET_OUT_DIR()
 add_library(meowlink SHARED
   src/main.cpp
   src/browser/client.cpp
+  src/browser/tabs.cpp
   src/ui/browser_window.cpp
 )
 SET_LIBRARY_TARGET_PROPERTIES(meowlink)
