@@ -6,10 +6,10 @@
 #include <string>
 #include <vector>
 
+#include "browser/navigation.h"
 #include "browser/tabs.h"
 #include "include/base/cef_callback.h"
 #include "include/cef_app.h"
-#include "include/cef_parser.h"
 #include "include/views/cef_label_button.h"
 #include "include/views/cef_scroll_view.h"
 #include "include/views/cef_textfield.h"
@@ -30,9 +30,14 @@ constexpr int kTabSpacing = 4;
 // CEF keyboard events use Windows virtual-key values on every platform.
 constexpr int kTabKey = 0x09;
 constexpr int kEnterKey = 0x0D;
+constexpr int kEscapeKey = 0x1B;
+constexpr int kLeftKey = 0x25;
+constexpr int kRightKey = 0x27;
+constexpr int kF5Key = 0x74;
 
 enum ControlId { kBack = 1, kForward, kReload, kAddress, kGo, kNewTab };
-enum CommandId { kCommandNewTab = 1, kCommandCloseTab, kCommandNextTab, kCommandPreviousTab };
+enum CommandId { kCommandNewTab = 1, kCommandCloseTab, kCommandNextTab, kCommandPreviousTab,
+                 kCommandAddress, kCommandBack, kCommandForward, kCommandReload, kCommandF5, kCommandStop };
 
 struct TabControls {
   TabId id;
@@ -61,6 +66,12 @@ class BrowserWindowDelegate final : public CefWindowDelegate,
     window->SetAccelerator(kCommandCloseTab, 'W', false, true, false, true);
     window->SetAccelerator(kCommandNextTab, kTabKey, false, true, false, true);
     window->SetAccelerator(kCommandPreviousTab, kTabKey, true, true, false, true);
+    window->SetAccelerator(kCommandAddress, 'L', false, true, false, true);
+    window->SetAccelerator(kCommandBack, kLeftKey, false, false, true, true);
+    window->SetAccelerator(kCommandForward, kRightKey, false, false, true, true);
+    window->SetAccelerator(kCommandReload, 'R', false, true, false, true);
+    window->SetAccelerator(kCommandF5, kF5Key, false, false, false, true);
+    window->SetAccelerator(kCommandStop, kEscapeKey, false, false, false, true);
     tabs_->CreateTab(kStartUrl);
     window->Show();
   }
@@ -80,7 +91,7 @@ class BrowserWindowDelegate final : public CefWindowDelegate,
   }
 
   bool CanClose(CefRefPtr<CefWindow>) override {
-    if (!tabs_ || tabs_->tabs().empty()) return true;
+    if (!tabs_ || tabs_->empty()) return true;
     tabs_->CloseAll();
     return false;
   }
@@ -120,7 +131,10 @@ class BrowserWindowDelegate final : public CefWindowDelegate,
     switch (id) {
       case kBack: browser->GoBack(); break;
       case kForward: browser->GoForward(); break;
-      case kReload: browser->Reload(); break;
+      case kReload:
+        if (tabs_->active()->loading) browser->StopLoad();
+        else browser->Reload();
+        break;
       case kGo: Navigate(); break;
     }
   }
@@ -144,6 +158,25 @@ class BrowserWindowDelegate final : public CefWindowDelegate,
         tabs_->Cycle(command_id == kCommandPreviousTab);
         FocusActivePage();
         return true;
+      case kCommandAddress:
+        address_->RequestFocus();
+        address_->SelectAll(false);
+        return true;
+      case kCommandBack:
+      case kCommandForward:
+      case kCommandReload:
+      case kCommandF5:
+      case kCommandStop:
+        if (auto browser = tabs_->ActiveBrowser()) {
+          if (command_id == kCommandBack) browser->GoBack();
+          else if (command_id == kCommandForward) browser->GoForward();
+          else if (command_id == kCommandStop) {
+            if (!tabs_->active()->loading) return false;
+            browser->StopLoad();
+          } else browser->Reload();
+          return true;
+        }
+        return false;
     }
     return false;
   }
@@ -196,7 +229,7 @@ class BrowserWindowDelegate final : public CefWindowDelegate,
     address_ = CefTextfield::CreateTextfield(this);
     address_->SetID(kAddress);
     address_->SetAccessibleName("Address");
-    address_->SetPlaceholderText("Enter URL");
+    address_->SetPlaceholderText("Search or enter URL");
     toolbar->AddChildView(address_);
     layout->SetFlexForView(address_, 1);
     go_ = AddButton(toolbar, kGo, "Go");
@@ -210,12 +243,19 @@ class BrowserWindowDelegate final : public CefWindowDelegate,
     back_->SetEnabled(active && browser && active->can_go_back);
     forward_->SetEnabled(active && browser && active->can_go_forward);
     reload_->SetEnabled(browser != nullptr);
+    const CefString reload_label = active && active->loading ? CefString("Stop") : CefString("Reload");
+    if (reload_->GetText() != reload_label) {
+      reload_->SetText(reload_label);
+      reload_->SetAccessibleName(reload_label);
+    }
     go_->SetEnabled(browser != nullptr);
     address_->SetEnabled(browser != nullptr);
 
     const TabId id = active ? active->id : 0;
     const CefString url = active ? active->url : CefString();
-    if (id != displayed_tab_ || url != displayed_url_) {
+    const bool loading = active && active->loading;
+    if (id != displayed_tab_ || url != displayed_url_ ||
+        (displayed_loading_ && !loading && !address_->HasFocus())) {
       // CEF's generated SetText binding rejects empty strings.
       if (url.empty() || url == kNewTabUrl) {
         address_->SelectAll(false);
@@ -227,9 +267,10 @@ class BrowserWindowDelegate final : public CefWindowDelegate,
       displayed_tab_ = id;
       displayed_url_ = url;
     }
+    displayed_loading_ = loading;
     window_->SetTitle(active ? active->title.ToString() + " - Meowlink" : "Meowlink");
 
-    if (tabs_->tabs().empty() && !close_posted_) {
+    if (tabs_->empty() && !close_posted_) {
       close_posted_ = true;
       // All OnBeforeClose callbacks completed; close the empty window next.
       CefPostTask(TID_UI, base::BindOnce([](CefRefPtr<CefWindow> window) {
@@ -316,17 +357,8 @@ class BrowserWindowDelegate final : public CefWindowDelegate,
   void Navigate() {
     auto browser = tabs_->ActiveBrowser();
     if (!browser) return;
-    auto url = address_->GetText().ToString();
+    const auto url = ResolveAddress(address_->GetText());
     if (url.empty()) return;
-    if (url == "chrome://sandbox" || url == "chrome://sandbox/") {
-      browser->GetMainFrame()->LoadURL(url);
-      return;
-    }
-    if (url.find("://") == std::string::npos) url = "https://" + url;
-    CefURLParts parts;
-    if (!CefParseURL(url, parts)) return;
-    const auto scheme = CefString(&parts.scheme).ToString();
-    if (scheme != "http" && scheme != "https") return;
     browser->GetMainFrame()->LoadURL(url);
     FocusActivePage();
   }
@@ -340,6 +372,7 @@ class BrowserWindowDelegate final : public CefWindowDelegate,
   std::vector<TabControls> tab_controls_;
   TabId displayed_tab_ = 0;
   CefString displayed_url_;
+  bool displayed_loading_ = false;
   bool close_posted_ = false;
   IMPLEMENT_REFCOUNTING(BrowserWindowDelegate);
 };

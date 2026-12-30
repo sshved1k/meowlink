@@ -21,6 +21,20 @@ class BrowserViewDelegate final : public CefBrowserViewDelegate {
   void OnBrowserCreated(CefRefPtr<CefBrowserView>, CefRefPtr<CefBrowser>) override {
     if (auto tabs = tabs_.lock()) tabs->OnBrowserReady(id_);
   }
+  CefRefPtr<CefBrowserViewDelegate> GetDelegateForPopupBrowserView(
+      CefRefPtr<CefBrowserView>, const CefBrowserSettings&, CefRefPtr<CefClient> client,
+      bool) override {
+    if (auto tabs = tabs_.lock()) {
+      return new BrowserViewDelegate(tabs_, tabs->PopupTabId(client));
+    }
+    return nullptr;
+  }
+  bool OnPopupBrowserViewCreated(CefRefPtr<CefBrowserView>,
+                                 CefRefPtr<CefBrowserView> popup, bool) override {
+    if (auto tabs = tabs_.lock(); tabs && tabs->AdoptPopup(popup)) return true;
+    if (auto browser = popup->GetBrowser()) browser->GetHost()->CloseBrowser(true);
+    return true;
+  }
 
  private:
   std::weak_ptr<TabManager> tabs_;
@@ -35,19 +49,80 @@ TabManager::TabManager(CefRefPtr<CefPanel> content, std::function<void()> change
   layout_ = content_->SetToBoxLayout(settings);
 }
 
-void TabManager::CreateTab(const CefString& url) {
+void TabManager::CreateTab(const CefString& url, bool foreground) {
   CEF_REQUIRE_UI_THREAD();
   const TabId id = next_id_++;
   CefBrowserSettings settings;
   auto view = CefBrowserView::CreateBrowserView(CreateBrowserClient(weak_from_this(), id),
       url, settings, nullptr, nullptr, new BrowserViewDelegate(weak_from_this(), id));
   if (!view) return;
+  AddTab(id, view, url, foreground);
+}
 
+void TabManager::AddTab(TabId id, CefRefPtr<CefBrowserView> view, const CefString& url, bool foreground) {
   view->SetVisible(false);
   tabs_.push_back(Tab{id, view, url, "New tab"});
   content_->AddChildView(view);
   layout_->SetFlexForView(view, 1);
-  Activate(id);
+  if (foreground || !active()) {
+    Activate(id);
+  } else {
+    Notify();
+  }
+}
+
+void TabManager::OpenLink(TabId source, const CefString& url, bool foreground) {
+  CefPostTask(TID_UI, base::BindOnce([](std::weak_ptr<TabManager> weak, TabId source,
+                                       CefString url, bool foreground) {
+    if (auto tabs = weak.lock()) {
+      const auto* opener = tabs->Find(source);
+      if (opener && !opener->closing) tabs->CreateTab(url, foreground);
+    }
+  }, weak_from_this(), source, url, foreground));
+}
+
+CefRefPtr<CefClient> TabManager::PreparePopup(TabId opener, int popup_id,
+                                               const CefString& url, bool foreground) {
+  const auto* source = Find(opener);
+  if (!source || source->closing) return nullptr;
+  const TabId id = next_id_++;
+  auto client = CreateBrowserClient(weak_from_this(), id);
+  popups_.push_back({opener, popup_id, id, url, client, foreground});
+  return client;
+}
+
+TabId TabManager::PopupTabId(CefRefPtr<CefClient> client) const {
+  const auto pending = std::find_if(popups_.begin(), popups_.end(), [&client](const PendingPopup& popup) {
+    return popup.client.get() == client.get();
+  });
+  return pending == popups_.end() ? 0 : pending->id;
+}
+
+bool TabManager::AdoptPopup(CefRefPtr<CefBrowserView> view) {
+  auto browser = view->GetBrowser();
+  if (!browser) return false;
+  const TabId id = PopupTabId(browser->GetHost()->GetClient());
+  const auto pending = std::find_if(popups_.begin(), popups_.end(), [id](const PendingPopup& popup) {
+    return popup.id == id;
+  });
+  if (pending == popups_.end()) return false;
+  auto popup = *pending;
+  popups_.erase(pending);
+  auto frame = browser->GetMainFrame();
+  auto url = frame ? frame->GetURL() : CefString();
+  if (url.empty()) url = popup.url;
+  AddTab(id, view, url, popup.foreground && !popup.close_requested);
+  OnNavigationChange(id, browser->IsLoading(), browser->CanGoBack(), browser->CanGoForward());
+  if (popup.close_requested) CloseTab(id);
+  else if (popup.foreground) view->RequestFocus();
+  return true;
+}
+
+void TabManager::AbortPopup(TabId opener, int popup_id) {
+  std::erase_if(popups_, [opener, popup_id](const PendingPopup& popup) {
+    return popup.opener == opener && popup.popup_id == popup_id;
+  });
+  Notify();
 }
 
 void TabManager::Activate(TabId id) {
@@ -86,6 +161,7 @@ void TabManager::CloseTab(TabId id) {
 }
 
 void TabManager::CloseAll() {
+  for (auto& popup : popups_) popup.close_requested = true;
   std::vector<TabId> ids;
   for (const auto& tab : tabs_) ids.push_back(tab.id);
   for (TabId id : ids) CloseTab(id);
@@ -130,23 +206,26 @@ void TabManager::OnTitleChange(TabId id, const CefString& title) {
   Notify();
 }
 
-void TabManager::OnNavigationChange(TabId id, bool can_go_back, bool can_go_forward) {
+void TabManager::OnNavigationChange(TabId id, bool loading, bool can_go_back, bool can_go_forward) {
   auto* tab = Find(id);
   if (!tab || tab->closing) return;
-  if (tab->can_go_back == can_go_back && tab->can_go_forward == can_go_forward) return;
+  if (tab->loading == loading && tab->can_go_back == can_go_back && tab->can_go_forward == can_go_forward) return;
+  tab->loading = loading;
   tab->can_go_back = can_go_back;
   tab->can_go_forward = can_go_forward;
   Notify();
 }
 
-void TabManager::OnCloseReady(TabId id) {
+bool TabManager::OnCloseReady(TabId id) {
   auto* tab = Find(id);
-  if (!tab || tab->closing) return;
+  if (!tab) return false;
+  if (tab->closing) return true;
   tab->closing = true;
   // Tear down the child view after DoClose returns, not the top-level window.
   CefPostTask(TID_UI, base::BindOnce([](std::weak_ptr<TabManager> weak, TabId id) {
     if (auto tabs = weak.lock()) tabs->RemoveReadyView(id);
   }, weak_from_this(), id));
+  return true;
 }
 
 void TabManager::RemoveReadyView(TabId id) {
@@ -167,8 +246,12 @@ void TabManager::RemoveReadyView(TabId id) {
 }
 
 void TabManager::OnBrowserClosed(TabId id) {
+  std::erase_if(popups_, [id](const PendingPopup& popup) { return popup.opener == id || popup.id == id; });
   auto* tab = Find(id);
-  if (!tab) return;
+  if (!tab) {
+    Notify();
+    return;
+  }
   const size_t index = static_cast<size_t>(tab - tabs_.data());
   const bool was_active = active_id_ == id;
   tabs_.erase(tabs_.begin() + index);
